@@ -13,6 +13,7 @@ use rfd::FileDialog;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::collections::HashMap;
 
 /// 设置自定义字体以支持中文显示
 fn setup_custom_fonts(ctx: &egui::Context) {
@@ -130,8 +131,8 @@ struct MyHasherApp {
     plugin_manager: PluginManager,
     /// 插件统计信息
     plugin_stats: PluginStats,
-    /// 选中的算法
-    selected_algorithm: String,
+    /// 选中的算法列表 (算法名 -> 是否选中)
+    selected_algorithms: std::collections::HashMap<String, bool>,
     /// 选中的文件列表
     selected_files: Vec<PathBuf>,
     /// 计算结果
@@ -180,16 +181,20 @@ impl MyHasherApp {
             }
         };
 
-        let selected_algorithm = plugin_stats
-            .algorithms
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "无可用算法".to_string());
+        // 初始化算法选择状态，默认选中第一个算法
+        let mut selected_algorithms = HashMap::new();
+        for algorithm in &plugin_stats.algorithms {
+            selected_algorithms.insert(algorithm.clone(), false);
+        }
+        // 如果有算法，默认选中第一个
+        if let Some(first_algorithm) = plugin_stats.algorithms.first() {
+            selected_algorithms.insert(first_algorithm.clone(), true);
+        }
 
         Self {
             plugin_manager,
             plugin_stats,
-            selected_algorithm,
+            selected_algorithms,
             selected_files: Vec::new(),
             hash_results: Vec::new(),
             task_status: TaskStatus::Idle,
@@ -224,35 +229,42 @@ impl MyHasherApp {
             return;
         }
 
-        if self.plugin_stats.algorithms.is_empty() {
-            self.status_message = "没有可用的哈希算法插件".to_string();
+        // 获取选中的算法
+        let selected_algorithms: Vec<String> = self.selected_algorithms
+            .iter()
+            .filter_map(|(algorithm, &selected)| {
+                if selected { Some(algorithm.clone()) } else { None }
+            })
+            .collect();
+
+        if selected_algorithms.is_empty() {
+            self.status_message = "请至少选择一个哈希算法".to_string();
             return;
         }
 
         self.task_status = TaskStatus::Computing;
         self.hash_results.clear();
-        self.status_message = "正在计算哈希值...".to_string();
+        self.status_message = format!("正在计算哈希值...（{} 个算法）", selected_algorithms.len());
 
         // 处理文本输入
         if !self.input_text.is_empty() {
             let input_bytes = self.input_text.as_bytes();
-            match self
-                .plugin_manager
-                .compute_hash(&self.selected_algorithm, input_bytes)
-            {
-                Ok(result) => {
-                    self.hash_results.push(FileHashResult {
-                        file_path: PathBuf::from("<文本输入>"),
-                        algorithm: self.selected_algorithm.clone(),
-                        result: Ok(result),
-                    });
-                }
-                Err(e) => {
-                    self.hash_results.push(FileHashResult {
-                        file_path: PathBuf::from("<文本输入>"),
-                        algorithm: self.selected_algorithm.clone(),
-                        result: Err(e),
-                    });
+            for algorithm in &selected_algorithms {
+                match self.plugin_manager.compute_hash(algorithm, input_bytes) {
+                    Ok(result) => {
+                        self.hash_results.push(FileHashResult {
+                            file_path: PathBuf::from("<文本输入>"),
+                            algorithm: algorithm.clone(),
+                            result: Ok(result),
+                        });
+                    }
+                    Err(e) => {
+                        self.hash_results.push(FileHashResult {
+                            file_path: PathBuf::from("<文本输入>"),
+                            algorithm: algorithm.clone(),
+                            result: Err(e),
+                        });
+                    }
                 }
             }
         }
@@ -261,32 +273,33 @@ impl MyHasherApp {
         for file_path in &self.selected_files {
             match fs::read(file_path) {
                 Ok(file_data) => {
-                    match self
-                        .plugin_manager
-                        .compute_hash(&self.selected_algorithm, &file_data)
-                    {
-                        Ok(result) => {
-                            self.hash_results.push(FileHashResult {
-                                file_path: file_path.clone(),
-                                algorithm: self.selected_algorithm.clone(),
-                                result: Ok(result),
-                            });
-                        }
-                        Err(e) => {
-                            self.hash_results.push(FileHashResult {
-                                file_path: file_path.clone(),
-                                algorithm: self.selected_algorithm.clone(),
-                                result: Err(e),
-                            });
+                    for algorithm in &selected_algorithms {
+                        match self.plugin_manager.compute_hash(algorithm, &file_data) {
+                            Ok(result) => {
+                                self.hash_results.push(FileHashResult {
+                                    file_path: file_path.clone(),
+                                    algorithm: algorithm.clone(),
+                                    result: Ok(result),
+                                });
+                            }
+                            Err(e) => {
+                                self.hash_results.push(FileHashResult {
+                                    file_path: file_path.clone(),
+                                    algorithm: algorithm.clone(),
+                                    result: Err(e),
+                                });
+                            }
                         }
                     }
                 }
                 Err(e) => {
-                    self.hash_results.push(FileHashResult {
-                        file_path: file_path.clone(),
-                        algorithm: self.selected_algorithm.clone(),
-                        result: Err(format!("读取文件失败: {}", e)),
-                    });
+                    for algorithm in &selected_algorithms {
+                        self.hash_results.push(FileHashResult {
+                            file_path: file_path.clone(),
+                            algorithm: algorithm.clone(),
+                            result: Err(format!("读取文件失败: {}", e)),
+                        });
+                    }
                 }
             }
         }
@@ -330,10 +343,18 @@ impl MyHasherApp {
             "哈希计算结果 - {}\n",
             chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
         ));
-        output.push_str(&format!("算法: {}\n\n", self.selected_algorithm));
+        
+        let selected_algorithms: Vec<String> = self.selected_algorithms
+            .iter()
+            .filter_map(|(algorithm, &selected)| {
+                if selected { Some(algorithm.clone()) } else { None }
+            })
+            .collect();
+        output.push_str(&format!("算法: {}\n\n", selected_algorithms.join(", ")));
 
         for result in &self.hash_results {
             output.push_str(&format!("文件: {}\n", result.file_path.display()));
+            output.push_str(&format!("算法: {}\n", result.algorithm));
             match &result.result {
                 Ok(hash_result) => {
                     output.push_str(&format!("哈希值: {}\n", hash_result.hash));
@@ -415,6 +436,15 @@ impl eframe::App for MyHasherApp {
                         match self.plugin_manager.load_all_plugins() {
                             Ok(count) => {
                                 self.plugin_stats = self.plugin_manager.get_stats();
+                                // 重新初始化算法选择状态
+                                self.selected_algorithms.clear();
+                                for algorithm in &self.plugin_stats.algorithms {
+                                    self.selected_algorithms.insert(algorithm.clone(), false);
+                                }
+                                // 默认选中第一个算法
+                                if let Some(first_algorithm) = self.plugin_stats.algorithms.first() {
+                                    self.selected_algorithms.insert(first_algorithm.clone(), true);
+                                }
                                 self.status_message = format!("重新加载完成，共 {} 个插件", count);
                             }
                             Err(e) => {
@@ -460,21 +490,41 @@ impl eframe::App for MyHasherApp {
             ui.heading("哈希计算器");
             ui.separator();
 
-            // 算法选择
-            ui.horizontal(|ui| {
-                ui.label("算法:");
-                egui::ComboBox::from_label("")
-                    .selected_text(&self.selected_algorithm)
-                    .show_ui(ui, |ui| {
-                        for algorithm in &self.plugin_stats.algorithms {
-                            ui.selectable_value(
-                                &mut self.selected_algorithm,
-                                algorithm.clone(),
-                                algorithm,
-                            );
+            // 算法选择 - 改为勾选框
+            ui.label("选择算法:");
+            ui.separator();
+            
+            // 显示算法勾选框
+            if self.plugin_stats.algorithms.is_empty() {
+                ui.label("没有可用的算法插件");
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for algorithm in &self.plugin_stats.algorithms {
+                        let mut selected = self.selected_algorithms.get(algorithm).copied().unwrap_or(false);
+                        if ui.checkbox(&mut selected, algorithm).changed() {
+                            self.selected_algorithms.insert(algorithm.clone(), selected);
                         }
-                    });
-            });
+                    }
+                });
+                
+                // 添加全选/全不选按钮
+                ui.horizontal(|ui| {
+                    if ui.button("全选").clicked() {
+                        for algorithm in &self.plugin_stats.algorithms {
+                            self.selected_algorithms.insert(algorithm.clone(), true);
+                        }
+                    }
+                    if ui.button("全不选").clicked() {
+                        for algorithm in &self.plugin_stats.algorithms {
+                            self.selected_algorithms.insert(algorithm.clone(), false);
+                        }
+                    }
+                    
+                    // 显示选中算法数量
+                    let selected_count = self.selected_algorithms.values().filter(|&&v| v).count();
+                    ui.label(format!("已选择: {} / {}", selected_count, self.plugin_stats.algorithms.len()));
+                });
+            }
 
             ui.separator();
 
@@ -511,6 +561,7 @@ impl eframe::App for MyHasherApp {
                 ui.separator();
                 ui.label(format!("已选择 {} 个文件:", self.selected_files.len()));
                 egui::ScrollArea::vertical()
+                    .id_salt("selected_files_scroll")
                     .max_height(100.0)
                     .show(ui, |ui| {
                         for file in &self.selected_files {
@@ -547,29 +598,50 @@ impl eframe::App for MyHasherApp {
                         });
                 });
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("results_scroll")
+                    .show(ui, |ui| {
+                    // 按文件分组显示结果
+                    let mut file_results: std::collections::HashMap<PathBuf, Vec<&FileHashResult>> = std::collections::HashMap::new();
                     for result in &self.hash_results {
+                        file_results.entry(result.file_path.clone()).or_insert_with(Vec::new).push(result);
+                    }
+                    
+                    for (file_path, results) in file_results {
                         ui.group(|ui| {
-                            ui.label(format!("文件: {}", result.file_path.display()));
-                            match &result.result {
-                                Ok(hash_result) => {
+                            ui.heading(format!("文件: {}", file_path.display()));
+                            ui.separator();
+                            
+                            for result in results {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("算法: {}", result.algorithm));
+                                    ui.separator();
+                                    
+                                    match &result.result {
+                                        Ok(hash_result) => {
+                                            ui.label("哈希值:");
+                                            ui.text_edit_singleline(&mut hash_result.hash.clone());
+                                            if ui.button("复制").clicked() {
+                                                ui.ctx().copy_text(hash_result.hash.clone());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            ui.colored_label(egui::Color32::RED, format!("错误: {}", e));
+                                        }
+                                    }
+                                });
+                                
+                                if let Ok(hash_result) = &result.result {
                                     ui.horizontal(|ui| {
-                                        ui.label("哈希值:");
-                                        ui.text_edit_singleline(&mut hash_result.hash.clone());
-                                        if ui.button("复制").clicked() {
-                                            ui.ctx().copy_text(hash_result.hash.clone());
+                                        if self.show_file_sizes {
+                                            ui.label(format!("大小: {} 字节", hash_result.input_size));
+                                        }
+                                        if self.show_computation_time {
+                                            ui.label(format!("耗时: {} 毫秒", hash_result.duration_ms));
                                         }
                                     });
-                                    if self.show_file_sizes {
-                                        ui.label(format!("大小: {} 字节", hash_result.input_size));
-                                    }
-                                    if self.show_computation_time {
-                                        ui.label(format!("耗时: {} 毫秒", hash_result.duration_ms));
-                                    }
                                 }
-                                Err(e) => {
-                                    ui.colored_label(egui::Color32::RED, format!("错误: {}", e));
-                                }
+                                ui.separator();
                             }
                         });
                     }
