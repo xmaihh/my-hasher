@@ -3,7 +3,7 @@
 //! 实现SHA256哈希计算功能的动态库插件
 
 use sha2::{Digest, Sha256};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::raw::c_char;
 use std::time::Instant;
 

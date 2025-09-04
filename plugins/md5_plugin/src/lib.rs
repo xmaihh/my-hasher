@@ -3,7 +3,7 @@
 //! 实现MD5哈希计算功能的动态库插件
 
 use md5;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::raw::c_char;
 use std::time::Instant;
 

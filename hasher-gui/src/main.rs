@@ -14,6 +14,68 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// 设置自定义字体以支持中文显示
+fn setup_custom_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    
+    // 尝试加载系统中文字体，按优先级顺序
+    let font_paths = if cfg!(target_os = "windows") {
+        vec![
+            ("C:/Windows/Fonts/msyh.ttc", "microsoft_yahei"),        // 微软雅黑
+            ("C:/Windows/Fonts/msyhbd.ttc", "microsoft_yahei_bold"), // 微软雅黑粗体
+            ("C:/Windows/Fonts/simsun.ttc", "simsun"),               // 宋体
+            ("C:/Windows/Fonts/simhei.ttf", "simhei"),               // 黑体
+            ("C:/Windows/Fonts/NotoSansCJK-Regular.ttc", "noto"),    // Noto字体
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            ("/System/Library/Fonts/PingFang.ttc", "pingfang"),
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "hiragino"),
+            ("/System/Library/Fonts/STHeiti Light.ttc", "stheiti"),
+        ]
+    } else {
+        vec![
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "wqy_microhei"),
+            ("/usr/share/fonts/truetype/arphic/uming.ttc", "arphic_uming"),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "noto_cjk"),
+            ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "liberation"),
+        ]
+    };
+    
+    let mut font_loaded = false;
+    
+    // 尝试加载字体
+    for (path, name) in font_paths {
+        if let Ok(font_data) = std::fs::read(path) {
+            println!("成功加载字体: {}", path);
+            fonts.font_data.insert(
+                name.to_owned(),
+                egui::FontData::from_owned(font_data).into(),
+            );
+            
+            // 将字体添加到字体族的开头（优先使用）
+            fonts.families.entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, name.to_owned());
+                
+            fonts.families.entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, name.to_owned());
+            
+            font_loaded = true;
+            break; // 加载成功就停止尝试其他字体
+        }
+    }
+    
+    if !font_loaded {
+        println!("警告: 未能加载任何中文字体，中文可能显示为方块");
+        println!("提示: 请确保系统已安装中文字体");
+    }
+    
+    // 应用字体设置
+    ctx.set_fonts(fonts);
+}
+
 fn main() -> Result<(), eframe::Error> {
     // 初始化日志
     env_logger::init();
@@ -37,7 +99,11 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "My Hasher - 哈希计算器",
         options,
-        Box::new(|cc| Box::new(MyHasherApp::new())),
+        Box::new(|cc| {
+            // 设置中文字体支持
+            setup_custom_fonts(&cc.egui_ctx);
+            Ok(Box::new(MyHasherApp::new()))
+        }),
     )
 }
 
@@ -323,16 +389,16 @@ impl eframe::App for MyHasherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 顶部菜单栏
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("文件", |ui| {
                     if ui.button("选择文件").clicked() {
                         self.select_files();
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("导出结果").clicked() {
                         self.export_results();
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("退出").clicked() {
@@ -343,7 +409,7 @@ impl eframe::App for MyHasherApp {
                 ui.menu_button("插件", |ui| {
                     if ui.button("插件信息").clicked() {
                         self.show_plugin_info = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("重新加载插件").clicked() {
                         match self.plugin_manager.load_all_plugins() {
@@ -355,14 +421,14 @@ impl eframe::App for MyHasherApp {
                                 self.status_message = format!("重新加载失败: {}", e);
                             }
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
 
                 ui.menu_button("帮助", |ui| {
                     if ui.button("关于").clicked() {
                         self.show_about = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             });
@@ -491,9 +557,7 @@ impl eframe::App for MyHasherApp {
                                         ui.label("哈希值:");
                                         ui.text_edit_singleline(&mut hash_result.hash.clone());
                                         if ui.button("复制").clicked() {
-                                            ui.output_mut(|o| {
-                                                o.copied_text = hash_result.hash.clone()
-                                            });
+                                            ui.ctx().copy_text(hash_result.hash.clone());
                                         }
                                     });
                                     if self.show_file_sizes {

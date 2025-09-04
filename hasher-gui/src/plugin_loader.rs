@@ -7,7 +7,6 @@ use anyhow::{anyhow, Result};
 use libloading::{Library, Symbol};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
