@@ -14,6 +14,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::io::Read;
 
 /// 设置自定义字体以支持中文显示
 fn setup_custom_fonts(ctx: &egui::Context) {
@@ -115,6 +118,63 @@ enum TaskStatus {
     Computing,
     Completed,
     Error(String),
+    Cancelled,
+}
+
+/// 进度信息
+#[derive(Debug, Clone)]
+struct ProgressInfo {
+    /// 当前处理的文件索引
+    current_file_index: usize,
+    /// 总文件数
+    total_files: usize,
+    /// 当前文件进度 (0.0 - 1.0)
+    current_file_progress: f32,
+    /// 当前处理的文件名
+    current_file_name: String,
+    /// 当前算法
+    current_algorithm: String,
+    /// 总体进度 (0.0 - 1.0)
+    overall_progress: f32,
+    /// 已处理的字节数
+    processed_bytes: u64,
+    /// 总字节数
+    total_bytes: u64,
+    /// 处理速度 (字节/秒)
+    speed_bps: u64,
+}
+
+/// 进度消息类型
+#[derive(Debug, Clone)]
+enum ProgressMessage {
+    Started {
+        total_files: usize,
+        total_bytes: u64,
+    },
+    FileStarted {
+        file_index: usize,
+        file_name: String,
+        file_size: u64,
+        algorithm: String,
+    },
+    FileProgress {
+        file_index: usize,
+        file_processed_bytes: u64,
+        file_size: u64,
+        total_processed_bytes: u64,
+        speed_bps: u64,
+    },
+    FileCompleted {
+        file_index: usize,
+        result: FileHashResult,
+    },
+    AllCompleted {
+        results: Vec<FileHashResult>,
+    },
+    Error {
+        error: String,
+    },
+    Cancelled,
 }
 
 /// 文件哈希结果
@@ -153,6 +213,14 @@ struct MyHasherApp {
     show_file_paths: bool,
     show_file_sizes: bool,
     show_computation_time: bool,
+    /// 进度信息
+    progress_info: Option<ProgressInfo>,
+    /// 进度消息接收器
+    progress_receiver: Option<Receiver<ProgressMessage>>,
+    /// 取消信号发送器
+    cancel_sender: Option<Sender<()>>,
+    /// 分块大小 (字节)
+    chunk_size: usize,
 }
 
 /// 导出格式
@@ -206,6 +274,10 @@ impl MyHasherApp {
             show_file_paths: true,
             show_file_sizes: true,
             show_computation_time: true,
+            progress_info: None,
+            progress_receiver: None,
+            cancel_sender: None,
+            chunk_size: 1024 * 1024, // 1MB 分块大小
         }
     }
 
@@ -242,11 +314,17 @@ impl MyHasherApp {
             return;
         }
 
+        // 如果正在计算，则取消当前任务
+        if matches!(self.task_status, TaskStatus::Computing) {
+            self.cancel_computation();
+            return;
+        }
+
         self.task_status = TaskStatus::Computing;
         self.hash_results.clear();
-        self.status_message = format!("正在计算哈希值...（{} 个算法）", selected_algorithms.len());
+        self.progress_info = None;
 
-        // 处理文本输入
+        // 处理文本输入（同步处理，因为通常很小）
         if !self.input_text.is_empty() {
             let input_bytes = self.input_text.as_bytes();
             for algorithm in &selected_algorithms {
@@ -269,43 +347,347 @@ impl MyHasherApp {
             }
         }
 
-        // 处理文件
-        for file_path in &self.selected_files {
-            match fs::read(file_path) {
-                Ok(file_data) => {
-                    for algorithm in &selected_algorithms {
-                        match self.plugin_manager.compute_hash(algorithm, &file_data) {
-                            Ok(result) => {
-                                self.hash_results.push(FileHashResult {
-                                    file_path: file_path.clone(),
-                                    algorithm: algorithm.clone(),
-                                    result: Ok(result),
-                                });
-                            }
-                            Err(e) => {
-                                self.hash_results.push(FileHashResult {
-                                    file_path: file_path.clone(),
-                                    algorithm: algorithm.clone(),
-                                    result: Err(e),
-                                });
-                            }
-                        }
-                    }
+        // 处理文件（异步处理）
+        if !self.selected_files.is_empty() {
+            self.start_file_processing(selected_algorithms);
+        } else {
+            self.task_status = TaskStatus::Completed;
+            self.status_message = format!("计算完成，共处理 {} 项", self.hash_results.len());
+        }
+    }
+
+    /// 开始文件处理
+    fn start_file_processing(&mut self, algorithms: Vec<String>) {
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        
+        self.progress_receiver = Some(progress_rx);
+        self.cancel_sender = Some(cancel_tx);
+
+        let files = self.selected_files.clone();
+        let chunk_size = self.chunk_size;
+        
+        // 克隆插件管理器用于后台线程
+        let plugin_manager = self.plugin_manager.clone();
+
+        // 启动后台处理线程
+        thread::spawn(move || {
+            Self::process_files_with_progress(
+                files,
+                algorithms,
+                plugin_manager,
+                chunk_size,
+                progress_tx,
+                cancel_rx,
+            );
+        });
+
+        self.status_message = "正在计算哈希值...".to_string();
+    }
+
+    /// 取消计算
+    fn cancel_computation(&mut self) {
+        if let Some(sender) = &self.cancel_sender {
+            let _ = sender.send(());
+            self.status_message = "正在取消计算...".to_string();
+        } else {
+            self.task_status = TaskStatus::Cancelled;
+            self.status_message = "计算已取消".to_string();
+            self.progress_info = None;
+            self.progress_receiver = None;
+            self.cancel_sender = None;
+        }
+    }
+
+    /// 后台处理文件的函数
+    fn process_files_with_progress(
+        files: Vec<PathBuf>,
+        algorithms: Vec<String>,
+        plugin_manager: PluginManager,
+        chunk_size: usize,
+        progress_tx: Sender<ProgressMessage>,
+        cancel_rx: Receiver<()>,
+    ) {
+        // 计算总字节数
+        let mut total_bytes = 0u64;
+        let mut file_sizes = Vec::new();
+        
+        for file_path in &files {
+            match fs::metadata(file_path) {
+                Ok(metadata) => {
+                    let size = metadata.len();
+                    file_sizes.push(size);
+                    total_bytes += size * algorithms.len() as u64;
                 }
-                Err(e) => {
-                    for algorithm in &selected_algorithms {
-                        self.hash_results.push(FileHashResult {
+                Err(_) => {
+                    file_sizes.push(0);
+                }
+            }
+        }
+
+        // 发送开始消息
+        let _ = progress_tx.send(ProgressMessage::Started {
+            total_files: files.len(),
+            total_bytes,
+        });
+
+        let mut results = Vec::new();
+        let mut processed_bytes = 0u64;
+        let start_time = std::time::Instant::now();
+
+        for (file_index, file_path) in files.iter().enumerate() {
+            // 检查取消信号
+            if cancel_rx.try_recv().is_ok() {
+                let _ = progress_tx.send(ProgressMessage::Cancelled);
+                return;
+            }
+
+            let file_size = file_sizes[file_index];
+            
+            for algorithm in &algorithms {
+                // 发送文件开始消息
+                let _ = progress_tx.send(ProgressMessage::FileStarted {
+                    file_index,
+                    file_name: file_path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                    file_size,
+                    algorithm: algorithm.clone(),
+                });
+
+                // 处理文件
+                let result = Self::process_single_file(
+                    file_path,
+                    algorithm,
+                    &plugin_manager,
+                    chunk_size,
+                    file_index,
+                    &progress_tx,
+                    &cancel_rx,
+                    &mut processed_bytes,
+                    start_time,
+                );
+
+                match result {
+                    Ok(hash_result) => {
+                        let file_result = FileHashResult {
                             file_path: file_path.clone(),
                             algorithm: algorithm.clone(),
-                            result: Err(format!("读取文件失败: {}", e)),
+                            result: Ok(hash_result),
+                        };
+                        
+                        let _ = progress_tx.send(ProgressMessage::FileCompleted {
+                            file_index,
+                            result: file_result.clone(),
                         });
+                        
+                        results.push(file_result);
+                    }
+                    Err(e) => {
+                        if e == "cancelled" {
+                            let _ = progress_tx.send(ProgressMessage::Cancelled);
+                            return;
+                        }
+                        
+                        let file_result = FileHashResult {
+                            file_path: file_path.clone(),
+                            algorithm: algorithm.clone(),
+                            result: Err(e),
+                        };
+                        
+                        let _ = progress_tx.send(ProgressMessage::FileCompleted {
+                            file_index,
+                            result: file_result.clone(),
+                        });
+                        
+                        results.push(file_result);
                     }
                 }
             }
         }
 
-        self.task_status = TaskStatus::Completed;
-        self.status_message = format!("计算完成，共处理 {} 项", self.hash_results.len());
+        // 发送完成消息
+        let _ = progress_tx.send(ProgressMessage::AllCompleted { results });
+    }
+
+    /// 处理单个文件
+    fn process_single_file(
+        file_path: &PathBuf,
+        algorithm: &str,
+        plugin_manager: &PluginManager,
+        chunk_size: usize,
+        file_index: usize,
+        progress_tx: &Sender<ProgressMessage>,
+        cancel_rx: &Receiver<()>,
+        processed_bytes: &mut u64,
+        start_time: std::time::Instant,
+    ) -> Result<HashResult, String> {
+        let file_start_time = std::time::Instant::now();
+        
+        // 打开文件
+        let mut file = match std::fs::File::open(file_path) {
+            Ok(f) => f,
+            Err(e) => return Err(format!("无法打开文件: {}", e)),
+        };
+
+        // 获取文件大小
+        let file_size = match file.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(e) => return Err(format!("无法获取文件信息: {}", e)),
+        };
+
+        let mut buffer = vec![0u8; chunk_size];
+        let mut file_processed = 0u64;
+        let mut all_data = Vec::new();
+
+        // 分块读取文件
+        loop {
+            // 检查取消信号
+            if cancel_rx.try_recv().is_ok() {
+                return Err("cancelled".to_string());
+            }
+
+            let bytes_read = match file.read(&mut buffer) {
+                Ok(0) => break, // 文件读取完毕
+                Ok(n) => n,
+                Err(e) => return Err(format!("读取文件失败: {}", e)),
+            };
+
+            all_data.extend_from_slice(&buffer[..bytes_read]);
+            file_processed += bytes_read as u64;
+            *processed_bytes += bytes_read as u64;
+
+            // 计算速度
+            let elapsed = start_time.elapsed().as_secs_f64();
+            let speed_bps = if elapsed > 0.0 {
+                (*processed_bytes as f64 / elapsed) as u64
+            } else {
+                0
+            };
+
+            // 发送进度更新
+            let _ = progress_tx.send(ProgressMessage::FileProgress {
+                file_index,
+                file_processed_bytes: file_processed,
+                file_size,
+                total_processed_bytes: *processed_bytes,
+                speed_bps,
+            });
+
+            // 小延迟以避免过于频繁的更新，但也要再次检查取消信号
+            thread::sleep(std::time::Duration::from_millis(10));
+            
+            // 再次检查取消信号
+            if cancel_rx.try_recv().is_ok() {
+                return Err("cancelled".to_string());
+            }
+        }
+
+        // 计算哈希
+        match plugin_manager.compute_hash(algorithm, &all_data) {
+            Ok(mut result) => {
+                // 更新实际耗时
+                result.duration_ms = file_start_time.elapsed().as_millis() as u64;
+                Ok(result)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 处理进度消息
+    fn handle_progress_messages(&mut self) {
+        let mut messages = Vec::new();
+        let mut should_clear_receiver = false;
+        
+        // 收集所有消息
+        if let Some(receiver) = &self.progress_receiver {
+            while let Ok(message) = receiver.try_recv() {
+                // 检查是否需要清理接收器
+                match &message {
+                    ProgressMessage::AllCompleted { .. } |
+                    ProgressMessage::Error { .. } |
+                    ProgressMessage::Cancelled => {
+                        should_clear_receiver = true;
+                    }
+                    _ => {}
+                }
+                messages.push(message);
+            }
+        }
+        
+        // 处理消息
+        for message in messages {
+            match message {
+                ProgressMessage::Started { total_files, total_bytes } => {
+                    self.progress_info = Some(ProgressInfo {
+                        current_file_index: 0,
+                        total_files,
+                        current_file_progress: 0.0,
+                        current_file_name: String::new(),
+                        current_algorithm: String::new(),
+                        overall_progress: 0.0,
+                        processed_bytes: 0,
+                        total_bytes,
+                        speed_bps: 0,
+                    });
+                }
+                ProgressMessage::FileStarted { file_index, file_name, file_size: _, algorithm } => {
+                    if let Some(progress) = &mut self.progress_info {
+                        progress.current_file_index = file_index;
+                        progress.current_file_name = file_name;
+                        progress.current_algorithm = algorithm;
+                        progress.current_file_progress = 0.0;
+                    }
+                }
+                ProgressMessage::FileProgress { file_index: _, file_processed_bytes, file_size, total_processed_bytes, speed_bps } => {
+                    if let Some(progress) = &mut self.progress_info {
+                        progress.current_file_progress = if file_size > 0 {
+                            file_processed_bytes as f32 / file_size as f32
+                        } else {
+                            1.0
+                        };
+                        progress.speed_bps = speed_bps;
+                        progress.processed_bytes = total_processed_bytes;
+                        
+                        // 更新总体进度
+                        if progress.total_bytes > 0 {
+                            progress.overall_progress = progress.processed_bytes as f32 / progress.total_bytes as f32;
+                        }
+                    }
+                    self.status_message = format!("正在处理: {} ({:.1}%)",
+                        self.progress_info.as_ref().map(|p| p.current_file_name.clone()).unwrap_or_default(),
+                        self.progress_info.as_ref().map(|p| p.current_file_progress * 100.0).unwrap_or(0.0)
+                    );
+                }
+                ProgressMessage::FileCompleted { file_index: _, result: _ } => {
+                    // 不在这里添加结果，等待AllCompleted统一处理
+                }
+                ProgressMessage::AllCompleted { results } => {
+                    // 只添加文件处理的结果，文本输入的结果已经在compute_hashes中添加了
+                    self.hash_results.extend(results);
+                    self.task_status = TaskStatus::Completed;
+                    self.status_message = format!("计算完成，共处理 {} 项", self.hash_results.len());
+                    self.progress_info = None;
+                }
+                ProgressMessage::Error { error } => {
+                    self.task_status = TaskStatus::Error(error.clone());
+                    self.status_message = format!("计算失败: {}", error);
+                    self.progress_info = None;
+                }
+                ProgressMessage::Cancelled => {
+                    self.task_status = TaskStatus::Cancelled;
+                    self.status_message = "计算已取消".to_string();
+                    self.progress_info = None;
+                }
+            }
+        }
+        
+        // 清理接收器和发送器
+        if should_clear_receiver {
+            self.progress_receiver = None;
+            self.cancel_sender = None;
+        }
     }
 
     /// 导出结果
@@ -408,6 +790,14 @@ impl MyHasherApp {
 
 impl eframe::App for MyHasherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 处理进度消息
+        self.handle_progress_messages();
+        
+        // 如果正在计算，请求重绘以更新进度条
+        if matches!(self.task_status, TaskStatus::Computing) {
+            ctx.request_repaint();
+        }
+
         // 顶部菜单栏
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -542,7 +932,13 @@ impl eframe::App for MyHasherApp {
                     self.select_files();
                 }
 
-                if ui.button("计算哈希").clicked() {
+                let button_text = if matches!(self.task_status, TaskStatus::Computing) {
+                    "取消计算"
+                } else {
+                    "计算哈希"
+                };
+                
+                if ui.button(button_text).clicked() {
                     self.compute_hashes();
                 }
 
@@ -555,6 +951,60 @@ impl eframe::App for MyHasherApp {
                     self.status_message = "已清空".to_string();
                 }
             });
+
+            // 显示进度条
+            if let Some(progress) = &self.progress_info {
+                ui.separator();
+                ui.group(|ui| {
+                    ui.heading("计算进度");
+                    
+                    // 当前文件信息
+                    ui.horizontal(|ui| {
+                        ui.label("当前文件:");
+                        ui.label(&progress.current_file_name);
+                        ui.separator();
+                        ui.label("算法:");
+                        ui.label(&progress.current_algorithm);
+                    });
+                    
+                    // 当前文件进度条
+                    ui.horizontal(|ui| {
+                        ui.label("文件进度:");
+                        let progress_bar = egui::ProgressBar::new(progress.current_file_progress)
+                            .text(format!("{:.1}%", progress.current_file_progress * 100.0));
+                        ui.add(progress_bar);
+                    });
+                    
+                    // 总体进度条
+                    ui.horizontal(|ui| {
+                        ui.label("总体进度:");
+                        let overall_progress_bar = egui::ProgressBar::new(progress.overall_progress)
+                            .text(format!("{:.1}%", progress.overall_progress * 100.0));
+                        ui.add(overall_progress_bar);
+                    });
+                    
+                    // 进度信息
+                    ui.horizontal(|ui| {
+                        ui.label(format!("文件: {} / {}",
+                            progress.current_file_index + 1,
+                            progress.total_files
+                        ));
+                        ui.separator();
+                        
+                        // 格式化文件大小
+                        let (processed_mb, total_mb) = (
+                            progress.processed_bytes as f64 / 1024.0 / 1024.0,
+                            progress.total_bytes as f64 / 1024.0 / 1024.0
+                        );
+                        ui.label(format!("数据: {:.1} / {:.1} MB", processed_mb, total_mb));
+                        ui.separator();
+                        
+                        // 格式化速度
+                        let speed_mb = progress.speed_bps as f64 / 1024.0 / 1024.0;
+                        ui.label(format!("速度: {:.1} MB/s", speed_mb));
+                    });
+                });
+            }
 
             // 显示选中的文件
             if !self.selected_files.is_empty() {

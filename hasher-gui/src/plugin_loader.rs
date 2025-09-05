@@ -73,9 +73,10 @@ impl LoadedPlugin {
 }
 
 /// 插件管理器
+#[derive(Clone)]
 pub struct PluginManager {
     /// 已加载的插件 (算法名 -> 插件)
-    plugins: HashMap<String, LoadedPlugin>,
+    plugins: Arc<HashMap<String, Arc<LoadedPlugin>>>,
     /// 插件目录路径
     plugin_dir: PathBuf,
 }
@@ -84,7 +85,7 @@ impl PluginManager {
     /// 创建新的插件管理器
     pub fn new<P: AsRef<Path>>(plugin_dir: P) -> Self {
         Self {
-            plugins: HashMap::new(),
+            plugins: Arc::new(HashMap::new()),
             plugin_dir: plugin_dir.as_ref().to_path_buf(),
         }
     }
@@ -189,14 +190,14 @@ impl PluginManager {
         }
         
         // 创建插件实例
-        let plugin = LoadedPlugin {
+        let plugin = Arc::new(LoadedPlugin {
             info: plugin_info.clone(),
             _library: library,
             functions,
-        };
+        });
         
         // 注册插件
-        self.plugins.insert(plugin_info.algorithm.clone(), plugin);
+        Arc::make_mut(&mut self.plugins).insert(plugin_info.algorithm.clone(), plugin);
         
         debug!("插件注册成功: {} v{} ({})", 
                plugin_info.name, plugin_info.version, plugin_info.algorithm);
@@ -210,8 +211,8 @@ impl PluginManager {
     }
     
     /// 根据算法名获取插件
-    pub fn get_plugin(&self, algorithm: &str) -> Option<&LoadedPlugin> {
-        self.plugins.get(algorithm)
+    pub fn get_plugin(&self, algorithm: &str) -> Option<Arc<LoadedPlugin>> {
+        self.plugins.get(algorithm).cloned()
     }
     
     /// 获取所有支持的算法名称
